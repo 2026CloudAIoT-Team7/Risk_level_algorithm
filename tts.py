@@ -1,3 +1,5 @@
+# 우선순위 음성 출력 전담 워커
+
 import asyncio
 import os
 import platform
@@ -8,8 +10,7 @@ from enum import IntEnum
 from typing import Optional
 import edge_tts
 
-VOICE = "ko-KR-SunHiNeural"
-SPEECH_RATE = "+10%"
+from config import TTS_SPEECH_RATE, TTS_VOICE
 
 
 class SpeechPriority(IntEnum):
@@ -21,11 +22,11 @@ class SpeechPriority(IntEnum):
 class SpeechTask:
     text: str
     priority: SpeechPriority
-    is_navigation: bool = False  # CRITICAL 종료 후 재개할 경로 안내인지 여부
+    is_navigation: bool = False
 
 
 def get_audio_command(file_path: str) -> list[str]:
-    """macOS, Android(Termux), Linux 환경에 맞는 오디오 재생 명령어를 반환합니다."""
+    """macOS, Android(Termux), Linux 환경에 맞는 오디오 재생 명령어 반환"""
     if platform.system() == "Darwin":
         return ["afplay", file_path]
 
@@ -37,11 +38,7 @@ def get_audio_command(file_path: str) -> list[str]:
 
 
 class TTSManager:
-    """
-    단일 프로세스 내에서 판단 로직(DecisionEngine)과 연결되는 비동기 TTS 매니저.
-    - CRITICAL 입력 시: 재생 중인 일반 안내를 즉시 강제 종료 후 보류(pending)하고 경고 재생
-    - WARNING 입력 시: 현재 아무것도 재생 중이지 않을 때만 1회 출력
-    """
+    """우선순위 기반 비동기 TTS 출력 매니저"""
 
     def __init__(self):
         self._normal_queue: asyncio.Queue[SpeechTask] = asyncio.Queue(maxsize=3)
@@ -56,35 +53,27 @@ class TTSManager:
 
     @property
     def is_speaking(self) -> bool:
-        """현재 음성 합성 또는 오디오 재생이 진행 중인지 여부"""
         return self._current_task is not None
 
     def start(self):
-        """백그라운드 TTS 워커 시작"""
         if self._worker_task is None or self._worker_task.done():
             self._worker_task = asyncio.create_task(self._worker_loop())
 
     async def stop(self):
-        """백그라운드 TTS 워커 종료"""
         if self._current_proc and self._current_proc.returncode is None:
             self._current_proc.terminate()
         if self._worker_task:
             self._worker_task.cancel()
 
     def set_critical_state(self, is_critical: bool):
-        """
-        판단 로직에서 CRITICAL 지속/해제 상태를 알려줄 때 호출.
-        CRITICAL이 해제(False)되면 보류해 두었던 경로 안내를 재개합니다.
-        """
         self._is_critical_active = is_critical
         if not is_critical and self._paused_nav_task is not None:
             self._wake_event.set()
 
     def enqueue_critical(self, text: str):
-        """긴급 경고 음성 요청 (즉시 기존 음성 중단)"""
+        """긴급 경고 음성 요청 (재생 중인 일반 안내 즉시 중단 및 백업)"""
         self._is_critical_active = True
 
-        # 현재 일반 안내가 재생 중이면 즉시 프로세스 중단 및 경로 안내 백업
         if self._current_task and self._current_task.priority == SpeechPriority.NORMAL:
             if self._current_task.is_navigation:
                 self._paused_nav_task = self._current_task
@@ -105,10 +94,7 @@ class TTSManager:
         self._wake_event.set()
 
     def enqueue_warning(self, text: str) -> bool:
-        """
-        주의(WARNING) 음성 요청.
-        현재 재생 중이거나 대기 중인 음성이 없을 때만 큐에 넣고 True 반환.
-        """
+        """현재 재생 중이거나 대기 중인 음성이 없을 때만 WARNING 1회 출력"""
         if self.is_speaking or not self._normal_queue.empty() or not self._critical_queue.empty():
             return False
 
@@ -120,7 +106,6 @@ class TTSManager:
         """경로 안내 및 목적지 후보 안내 요청"""
         task = SpeechTask(text=text, priority=SpeechPriority.NORMAL, is_navigation=is_navigation)
 
-        # 새로운 경로 안내가 들어오면 기존 보류된 경로 안내는 최신 내용으로 덮어씀
         if is_navigation and self._is_critical_active:
             self._paused_nav_task = task
             return
@@ -136,13 +121,12 @@ class TTSManager:
         self._wake_event.set()
 
     async def _speak_text(self, text: str):
-        communicate = edge_tts.Communicate(text, VOICE, rate=SPEECH_RATE)
+        communicate = edge_tts.Communicate(text, TTS_VOICE, rate=TTS_SPEECH_RATE)
         with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as tmp_file:
             temp_path = tmp_file.name
 
         try:
             await communicate.save(temp_path)
-            # 합성 도중 CRITICAL 인터럽트가 걸렸다면 재생하지 않고 즉시 탈출
             if self._current_task and self._current_task.priority == SpeechPriority.NORMAL and self._is_critical_active:
                 return
 
@@ -184,7 +168,7 @@ class TTSManager:
                     self._current_task = None
                 continue
 
-            # 3순위: 일반 안내(경로 안내 / 목적지 후보 / WARNING)
+            # 3순위: 일반 안내 (경로 안내 / 목적지 후보 / WARNING)
             if not self._normal_queue.empty() and not self._is_critical_active:
                 task = self._normal_queue.get_nowait()
                 self._current_task = task
@@ -198,6 +182,5 @@ class TTSManager:
                     self._normal_queue.task_done()
                 continue
 
-            # 처리할 작업이 없으면 이벤트 대기
             self._wake_event.clear()
             await self._wake_event.wait()
